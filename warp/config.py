@@ -84,7 +84,7 @@ Note: Strict and checked modes impact performance.
 """
 
 
-version: str = "1.20.0.dev0"
+version: str = "1.20.0.dev20261114+fpgs.1"
 """Warp version string"""
 
 verify_fp: bool = False
