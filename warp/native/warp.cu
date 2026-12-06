@@ -3942,10 +3942,13 @@ bool wp_cuda_graph_create_exec(void* context, void* stream, void* graph, void** 
 {
     ContextGuard guard(context);
 
+    // Keep each kernel node's priority (captured from its stream's priority): without
+    // cudaGraphInstantiateFlagUseNodePriority every node of the graph runs at the launch stream's priority.
     cudaGraphExec_t graph_exec = NULL;
-    if (!check_cuda(
-            cudaGraphInstantiateWithFlags(&graph_exec, (cudaGraph_t)graph, cudaGraphInstantiateFlagAutoFreeOnLaunch)
-        ))
+    if (!check_cuda(cudaGraphInstantiateWithFlags(
+            &graph_exec, (cudaGraph_t)graph,
+            cudaGraphInstantiateFlagAutoFreeOnLaunch | cudaGraphInstantiateFlagUseNodePriority
+        )))
         return false;
 
     // Usually uploading the graph explicitly is optional, but when updating graph nodes (e.g., indirect dispatch)

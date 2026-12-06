@@ -1707,7 +1707,8 @@ void* wp_apic_get_cuda_graph_exec(APICGraph* graph)
 
     if (!graph->cuda_graph_exec) {
         cudaError_t err = cudaGraphInstantiateWithFlags(
-            (cudaGraphExec_t*)&graph->cuda_graph_exec, (cudaGraph_t)graph->cuda_graph, 0
+            (cudaGraphExec_t*)&graph->cuda_graph_exec, (cudaGraph_t)graph->cuda_graph,
+            cudaGraphInstantiateFlagUseNodePriority
         );
         if (err != cudaSuccess) {
             wp::set_error_string("Warp APIC error: Failed to instantiate graph: %d", err);
