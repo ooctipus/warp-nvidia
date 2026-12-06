@@ -80,6 +80,26 @@ def accum_kernel(a: wp.array[float], b: wp.array[float]):
 graph_module_load_devices = get_test_devices_with_cuda_graph_module_load("all")
 
 
+_stamp_snippet = """
+#if defined(__CUDA_ARCH__)
+    unsigned long long t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    unsigned long long t = t0;
+    while (t - t0 < (unsigned long long)spin_ns) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    if (threadIdx.x == 0) stamps[blockIdx.x] = t0;
+#endif
+"""
+
+
+@wp.func_native(_stamp_snippet)
+def _stamp_start_and_spin(spin_ns: int, stamps: wp.array[wp.uint64]): ...
+
+
+@wp.kernel
+def stamp_start_and_spin_kernel(spin_ns: int, stamps: wp.array[wp.uint64]):
+    _stamp_start_and_spin(spin_ns, stamps)
+
+
 class TestGraph(unittest.TestCase):
     def test_cuda_graph_memory_bindings(self):
         core = wp._src.context.runtime.core
@@ -495,6 +515,62 @@ def test_graph_alloc(test, device):
 # CUDA-only tests
 #
 ############################################################
+
+
+def test_cuda_graph_keeps_node_priorities(test, device):
+    """A graph keeps the priorities its kernel nodes were captured with.
+
+    A wide low-priority launch (many waves of one-warp blocks) and a narrow high-priority one fork from one event. The
+    graph must run the narrow launch's blocks ahead of the wide launch's waiting blocks, as an eager launch does: its
+    first block starts in the first half of the wide launch's dispatch, not after it.
+    """
+    cu = ctypes.CDLL("libcuda.so.1")
+    least, greatest = ctypes.c_int(), ctypes.c_int()
+    with device.context_guard:
+        cu.cuCtxGetStreamPriorityRange(ctypes.byref(least), ctypes.byref(greatest))
+    if greatest.value == least.value:
+        test.skipTest("Device has a single stream priority")
+
+    wide_blocks, narrow_blocks, spin_ns = 64 * 1024, 13, 10000
+    wide_stamps = wp.zeros(wide_blocks, dtype=wp.uint64, device=device)
+    narrow_stamps = wp.zeros(narrow_blocks, dtype=wp.uint64, device=device)
+    main = device.stream
+    low = wp.Stream(device, priority=least.value)
+    high = wp.Stream(device, priority=greatest.value)
+
+    wp.load_module(device=device)
+    with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+        fork = main.record_event()
+        low.wait_event(fork)
+        high.wait_event(fork)
+        wp.launch(
+            stamp_start_and_spin_kernel,
+            dim=wide_blocks * 32,
+            block_dim=32,
+            inputs=[spin_ns, wide_stamps],
+            device=device,
+            stream=low,
+        )
+        wp.launch(
+            stamp_start_and_spin_kernel,
+            dim=narrow_blocks * 32,
+            block_dim=32,
+            inputs=[0, narrow_stamps],
+            device=device,
+            stream=high,
+        )
+        main.wait_stream(low)
+        main.wait_stream(high)
+
+    delays = []
+    for _ in range(5):
+        wp.capture_launch(capture.graph)
+        wp.synchronize_device(device)
+        wide, narrow = wide_stamps.numpy().astype(np.int64), narrow_stamps.numpy().astype(np.int64)
+        delays.append((narrow.min() - wide.min()) / (wide.max() - wide.min()))
+
+    # cuGraphExecGetFlags does not report cudaGraphInstantiateFlagUseNodePriority (driver 13.5): the order shows it.
+    test.assertLess(np.median(delays), 0.5, f"narrow launch's start in the wide launch's dispatch: {delays}")
 
 
 def test_cuda_graph_alloc_free_preserves_merged_frontier(test, device):
@@ -1526,6 +1602,12 @@ add_function_test(
     TestGraph,
     "test_cuda_capture_apic_disabled_does_not_retain_caller",
     test_cuda_capture_apic_disabled_does_not_retain_caller,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestGraph,
+    "test_cuda_graph_keeps_node_priorities",
+    test_cuda_graph_keeps_node_priorities,
     devices=cuda_devices,
 )
 add_function_test(
